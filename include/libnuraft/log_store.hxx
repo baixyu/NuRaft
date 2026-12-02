@@ -87,6 +87,29 @@ public:
     virtual void end_of_append_batch(ulong start, ulong cnt) {}
 
     /**
+     * Leader-side batch boundary, used instead of `end_of_append_batch`
+     * on the client-request path when `raft_params::parallel_log_appending_`
+     * is on.
+     *
+     * The leader calls this while holding its client-request lock, so a
+     * blocking implementation serializes every proposal behind the disk.
+     * An implementation may instead start making the batch durable and
+     * return at once; it must then report the outcome through
+     * `raft_server::notify_log_append_completion`, and `last_durable_index`
+     * must not cover the batch before it is durable.
+     *
+     * @param start The start log index number (inclusive).
+     * @param cnt The number of log entries written.
+     * @return `true` if the batch is durable when this returns (the default,
+     *         which calls `end_of_append_batch`), `false` if durability is
+     *         still in progress.
+     */
+    virtual bool start_append_batch_durability(ulong start, ulong cnt) {
+        end_of_append_batch(start, cnt);
+        return true;
+    }
+
+    /**
      * Get log entries with index [start, end).
      *
      * Return nullptr to indicate error if any log entry within the requested range

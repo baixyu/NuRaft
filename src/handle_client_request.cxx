@@ -338,20 +338,35 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
         if (num_entries) {
             const auto append_batch_started = std::chrono::steady_clock::now();
             allocation_phase = "end_of_append_batch";
-            log_store_->end_of_append_batch(last_idx - num_entries + 1, num_entries);
+            bool batch_durable = true;
+            if (params->parallel_log_appending_) {
+                // The store may only start the disk write here. Completion then
+                // arrives through `notify_log_append_completion()`, and the
+                // commit decision reads `last_durable_index()`.
+                batch_durable = log_store_->start_append_batch_durability(
+                    last_idx - num_entries + 1, num_entries);
+            } else {
+                log_store_->end_of_append_batch(last_idx - num_entries + 1,
+                                                num_entries);
+            }
             const auto append_batch_ended = std::chrono::steady_clock::now();
-            cb_func::AppendBatchDurabilityArgs durability_args{
-                last_idx - num_entries + 1, last_idx,
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                    append_batch_ended - append_batch_started).count()),
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                    append_batch_started.time_since_epoch()).count()),
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                    append_batch_ended.time_since_epoch()).count())};
-            cb_func::Param durability_param(id_, leader_);
-            durability_param.ctx = &durability_args;
-            allocation_phase = "local_append_batch_durable_callback";
-            ctx_->cb_func_.call(cb_func::LocalAppendBatchDurable, &durability_param);
+            if (batch_durable) {
+                // Only a batch that is durable now has a durability time to
+                // report; an asynchronous one would report the enqueue time.
+                cb_func::AppendBatchDurabilityArgs durability_args{
+                    last_idx - num_entries + 1, last_idx,
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                        append_batch_ended - append_batch_started).count()),
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                        append_batch_started.time_since_epoch()).count()),
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                        append_batch_ended.time_since_epoch()).count())};
+                cb_func::Param durability_param(id_, leader_);
+                durability_param.ctx = &durability_args;
+                allocation_phase = "local_append_batch_durable_callback";
+                ctx_->cb_func_.call(cb_func::LocalAppendBatchDurable,
+                                    &durability_param);
+            }
         }
         allocation_phase = "update_precommit_index";
         try_update_precommit_index(last_idx);

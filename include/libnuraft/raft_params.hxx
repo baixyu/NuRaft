@@ -99,6 +99,7 @@ struct raft_params {
         , use_bg_thread_for_snapshot_io_(false)
         , use_full_consensus_among_healthy_members_(false)
         , parallel_log_appending_(false)
+        , leader_commit_requires_local_durability_(false)
         , max_log_gap_in_stream_(0)
         , max_bytes_in_flight_in_stream_(0)
         , heartbeat_side_channel_(false)
@@ -642,6 +643,18 @@ public:
      * before returning the response.
      */
     bool parallel_log_appending_;
+
+    /**
+     * Only meaningful with `parallel_log_appending_`.
+     *
+     * If `true`, the leader never advances the commit index past its own
+     * durable log index, even when the other members alone form a quorum.
+     * The leader then never applies an entry that its own log store has not
+     * made durable, which `parallel_log_appending_` otherwise allows (see
+     * above). Replication still runs in parallel with the local disk write;
+     * only the commit decision waits for both.
+     */
+    bool leader_commit_requires_local_durability_;
 
     /**
      * If non-zero, streaming mode is enabled and `append_entries` requests are

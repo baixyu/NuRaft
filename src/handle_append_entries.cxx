@@ -1486,6 +1486,17 @@ ulong raft_server::get_expected_committed_log_idx() {
         p_tr( "commit index adjusted: %" PRIu64 " -> %" PRIu64,
               aci_params.expected_commit_index_, adjusted_commit_index );
     }
+    ptr<raft_params> params = ctx_->get_params();
+    if ( params->parallel_log_appending_ &&
+         params->leader_commit_requires_local_durability_ &&
+         adjusted_commit_index > leader_index ) {
+        // The other members may already form a quorum while this leader's own
+        // disk write is still in flight. Wait for it: committing now would let
+        // this member apply an entry its own log does not hold durably.
+        p_tr( "commit index capped by local durability: %" PRIu64 " -> %" PRIu64,
+              adjusted_commit_index, leader_index );
+        adjusted_commit_index = leader_index;
+    }
     return adjusted_commit_index;
 }
 
