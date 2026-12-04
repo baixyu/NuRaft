@@ -126,6 +126,7 @@ struct asio_service_options {
         , crc_on_payload_(false)
         , corrupted_msg_handler_(nullptr)
         , streaming_mode_(false)
+        , pipelined_append_responses_max_(0)
         {}
 
     /**
@@ -284,6 +285,20 @@ struct asio_service_options {
      * The order of responses will be identical to the order of requests.
      */
     bool streaming_mode_;
+
+    /**
+     * (Percona, ADR-0042) If non-zero, an incoming session keeps reading
+     * requests while an AppendEntries response is deferred (see
+     * `raft_params::follower_deferred_durable_ack_`), so that requests
+     * arriving during one WAL fsync share the next.  Responses still go out
+     * in request order; at most this many may wait per session, after which
+     * the session stops reading until the oldest is sent.  Each session then
+     * runs all its handlers on its own strand.
+     *
+     * Zero keeps the stock behaviour: read one request, answer it, then read
+     * the next.
+     */
+    size_t pipelined_append_responses_max_;
 };
 
 }

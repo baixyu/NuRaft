@@ -56,6 +56,7 @@ limitations under the License.
 
 #include <atomic>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <list>
 #include <new>
@@ -264,6 +265,11 @@ public:
         , cached_port_(0)
         , crc_header_(0)
         , crc_from_msg_(0)
+        , pipelined_max_(_impl->get_options().pipelined_append_responses_max_)
+        , strand_(asio::make_strand(io))
+        , stopped_(false)
+        , reading_(false)
+        , writing_(false)
     {
         p_tr("asio rpc session created: %p", this);
     }
@@ -343,12 +349,14 @@ public:
     }
 
     void start(ptr<rpc_session> self) {
+        if (stopped_) return;
+        reading_ = true;
         header_->pos(0);
-        aa::read( ssl_enabled_, ssl_socket_, socket_,
-                  asio::buffer( header_->data(), RPC_REQ_HEADER_SIZE ),
+        session_read( asio::buffer( header_->data(), RPC_REQ_HEADER_SIZE ),
                   [this, self]
                   (const ERROR_CODE& err, size_t) -> void
         {
+            if (stopped_) return;
             if (err) {
                 p_er( "session %" PRIu64 " failed to read rpc header from socket %s:%u "
                       "due to error %d, %s, ref count %" PRIu64 "",
@@ -450,9 +458,8 @@ public:
                 // Carry some data, need to read further.
                 try {
                     ptr<buffer> log_ctx = buffer::alloc((size_t)data_size);
-                    aa::read( ssl_enabled_, ssl_socket_, socket_,
-                              asio::buffer( log_ctx->data(),
-                                            (size_t)data_size ),
+                    session_read( asio::buffer( log_ctx->data(),
+                                                (size_t)data_size ),
                               std::bind( &rpc_session::read_log_data,
                                          self,
                                          log_ctx,
@@ -475,6 +482,9 @@ public:
     }
 
     void stop() {
+        // Idempotent: with pipelined responses (ADR-0042) a failed deferred
+        // response and a read error can both end the session.
+        if (stopped_.exchange(true)) return;
         invoke_connection_callback(false);
         close_socket();
         if (callback_) {
@@ -526,6 +536,7 @@ private:
     void read_log_data(ptr<buffer> log_ctx,
                        const ERROR_CODE& err,
                        size_t bytes_read) {
+        if (stopped_) return;
         if (!err) {
             this->read_complete(header_, log_ctx);
         } else {
@@ -727,6 +738,11 @@ private:
             return;
         }
 
+        if (pipelined_max_) {
+            pipelined_dispatch(self, req, resp);
+            return;
+        }
+
         if (resp->has_async_cb()) {
             // Response will be ready later, setup a callback function
             // (auto-forwarding with `client_request` type in async handling
@@ -786,6 +802,158 @@ private:
         ptr<rpc_session> self = this->shared_from_this();
 
        try {
+        ptr<buffer> resp_buf = serialize_resp(req, resp);
+        aa::write( ssl_enabled_, ssl_socket_, socket_,
+                   asio::buffer(resp_buf->data_begin(), resp_buf->size()),
+                   [this, self, resp_buf]
+                   (ERROR_CODE err_code, size_t) -> void
+        {
+            // To avoid releasing `resp_buf` before the write is done.
+            (void)resp_buf;
+            if (!err_code) {
+                this->start(self);
+            } else {
+                p_er( "session %" PRIu64 " failed to send response to peer due "
+                      "to error %d",
+                      session_id_,
+                      err_code.value() );
+                this->stop();
+            }
+        } );
+
+       } catch (std::exception& ex) {
+        p_er( "session %" PRIu64 " failed to process request message "
+              "due to error: %s",
+              this->session_id_,
+              ex.what() );
+        this->stop();
+       }
+    }
+
+private:
+    // ---- ADR-0042 P3: pipelined responses (`pipelined_max_ != 0`). ----
+    //
+    // Every handler of such a session runs on `strand_`, so the members below
+    // need no lock; a deferred result arriving on another thread posts into
+    // the strand.  Responses leave strictly in request order (I5); at most
+    // `pipelined_max_` wait, after which reading pauses (I6).
+
+    struct ordered_resp {
+        ptr<req_msg> req_;
+        ptr<resp_msg> resp_;
+        bool ready_;
+        bool failed_;
+    };
+
+    template<typename BB, typename FF>
+    void session_read(const BB& buffer, FF func) {
+        if (pipelined_max_) {
+            aa::read( ssl_enabled_, ssl_socket_, socket_, buffer,
+                      asio::bind_executor(strand_, std::move(func)) );
+        } else {
+            aa::read( ssl_enabled_, ssl_socket_, socket_, buffer,
+                      std::move(func) );
+        }
+    }
+
+    // On the strand, right after `process_req()` returned `resp`.
+    void pipelined_dispatch(ptr<rpc_session> self,
+                            ptr<req_msg> req,
+                            ptr<resp_msg> resp) {
+        reading_ = false;
+        const bool pending = resp->has_async_cb();
+        if (!pending && resp->has_cb()) resp = resp->call_cb(resp);
+        ptr<ordered_resp> slot =
+            cs_new<ordered_resp>( ordered_resp{ req, resp, !pending, false } );
+        ordered_.push_back(slot);
+
+        if (pending) {
+            ptr< cmd_result< ptr<buffer> > > ret = resp->call_async_cb();
+            ret->when_ready(
+                [this, self, slot]
+                ( cmd_result<ptr<buffer>, ptr<std::exception>>& res,
+                  ptr<std::exception>& exp ) {
+                    // ADR-0042 I4: a deferred AppendEntries response that
+                    // did not become true is never sent.
+                    const bool failed =
+                        slot->req_->get_type() ==
+                            msg_type::append_entries_request &&
+                        res.get_result_code() != cmd_result_code::OK;
+                    ptr<buffer> ctx = res.get();
+                    asio::post( strand_,
+                                [this, self, slot, failed, ctx]() {
+                        if (!failed) slot->resp_->set_ctx(ctx);
+                        slot->failed_ = failed;
+                        slot->ready_ = true;
+                        flush_ordered(self);
+                    } );
+                    // Last: this destroys the running handler.
+                    res.reset();
+                } );
+        }
+
+        // Read ahead past a deferred response (that is the point: the next
+        // request shares the WAL batch in flight), or when responses are
+        // already queued.  A lone ready response keeps the stock order:
+        // write it, then read.
+        if ( (pending || ordered_.size() > 1) &&
+             ordered_.size() < pipelined_max_ ) {
+            start(self);
+        }
+        flush_ordered(self);
+    }
+
+    // On the strand.
+    void flush_ordered(ptr<rpc_session> self) {
+        if (stopped_ || writing_ || ordered_.empty()) return;
+        ptr<ordered_resp> front = ordered_.front();
+        if (!front->ready_) return;
+        if (front->failed_) {
+            p_wn( "session %" PRIu64 ": dropping a deferred append_entries "
+                  "response, closing the session",
+                  session_id_ );
+            // Also abort the outstanding read, so no further request is
+            // processed on a session whose responses can no longer be sent.
+            ERROR_CODE ignored;
+            socket().shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+            this->stop();
+            return;
+        }
+
+        ptr<buffer> resp_buf;
+        try {
+            resp_buf = serialize_resp(front->req_, front->resp_);
+        } catch (std::exception& ex) {
+            p_er( "session %" PRIu64 " failed to serialize a response: %s",
+                  session_id_, ex.what() );
+            this->stop();
+            return;
+        }
+        writing_ = true;
+        aa::write( ssl_enabled_, ssl_socket_, socket_,
+                   asio::buffer(resp_buf->data_begin(), resp_buf->size()),
+                   asio::bind_executor( strand_,
+                   [this, self, resp_buf]
+                   (ERROR_CODE err_code, size_t) -> void
+        {
+            (void)resp_buf;
+            writing_ = false;
+            if (stopped_) return;
+            if (err_code) {
+                p_er( "session %" PRIu64 " failed to send response to peer due "
+                      "to error %d",
+                      session_id_,
+                      err_code.value() );
+                this->stop();
+                return;
+            }
+            ordered_.pop_front();
+            if (!reading_ && ordered_.size() < pipelined_max_) start(self);
+            flush_ordered(self);
+        } ) );
+    }
+
+    ptr<buffer> serialize_resp(ptr<req_msg>& req, ptr<resp_msg>& resp) {
         ptr<buffer> resp_ctx = resp->get_ctx();
         int32 resp_ctx_size = (resp_ctx) ? resp_ctx->size() : 0;
         int32 result_code_size = sizeof(int32_t);
@@ -863,35 +1031,9 @@ private:
         if (flags & INCLUDE_RESULT_CODE) {
             bs.put_i32(resp->get_result_code());
         }
-
-        aa::write( ssl_enabled_, ssl_socket_, socket_,
-                   asio::buffer(resp_buf->data_begin(), resp_buf->size()),
-                   [this, self, resp_buf]
-                   (ERROR_CODE err_code, size_t) -> void
-        {
-            // To avoid releasing `resp_buf` before the write is done.
-            (void)resp_buf;
-            if (!err_code) {
-                this->start(self);
-            } else {
-                p_er( "session %" PRIu64 " failed to send response to peer due "
-                      "to error %d",
-                      session_id_,
-                      err_code.value() );
-                this->stop();
-            }
-        } );
-
-       } catch (std::exception& ex) {
-        p_er( "session %" PRIu64 " failed to process request message "
-              "due to error: %s",
-              this->session_id_,
-              ex.what() );
-        this->stop();
-       }
+        return resp_buf;
     }
 
-private:
     uint64_t session_id_;
     asio_service_impl* impl_;
     ptr<msg_handler> handler_;
@@ -930,6 +1072,14 @@ private:
      * CRC number from the request header.
      */
     uint32_t crc_from_msg_;
+
+    // ADR-0042 P3, see `pipelined_dispatch()`.
+    const size_t pipelined_max_;
+    asio::strand<asio::io_context::executor_type> strand_;
+    std::atomic<bool> stopped_;
+    bool reading_;
+    bool writing_;
+    std::deque< ptr<ordered_resp> > ordered_;
 };
 
 // rpc listener implementation
