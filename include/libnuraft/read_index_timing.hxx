@@ -102,6 +102,14 @@ struct peer_liveness_timing_snapshot {
     std::uint64_t heartbeat_side_channel_sent{0};
     std::uint64_t heartbeat_side_channel_accepted{0};
     std::uint64_t heartbeat_side_channel_failed{0};
+    // Inbound AppendEntries that carried log entries (heartbeats excluded),
+    // so that per-batch averages are not diluted by empty requests.
+    timing_stats_snapshot inbound_batch_lock_wait;
+    timing_stats_snapshot inbound_batch_handler;
+    timing_stats_snapshot inbound_batch_log_work;
+    timing_stats_snapshot inbound_batch_durable_wait;
+    timing_stats_snapshot inbound_batch_commit;
+    std::uint64_t inbound_batch_entries{0};
 };
 
 }  // namespace nuraft

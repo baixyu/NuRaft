@@ -903,6 +903,14 @@ public:
                            ulong* config_log_index_out,
                            bool include_matched_idx_updates = false) const;
 
+    /**
+     * Per-peer timing of AppendEntries this server received, whatever its
+     * role (a follower sees its leader here).  Unlike `get_peer_info_all()`,
+     * this does not require being the leader.
+     */
+    std::vector<std::pair<int32, peer_liveness_timing_snapshot>>
+        get_inbound_append_timing_all() const;
+
     /** Total ReadIndex RPC pool allocation failures caused by all slots being busy. */
     uint64_t get_read_index_rpc_pool_saturation_count() const;
 

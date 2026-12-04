@@ -788,6 +788,8 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
         if (source_it != peers_.end()) {
             append_source_peer = source_it->second;
             append_source_peer->record_inbound_append_lock_wait(lock_wait_us);
+            if (!req.log_entries().empty())
+                append_source_peer->record_inbound_batch_lock_wait(lock_wait_us);
         }
     }
     if ( req.get_type() == msg_type::append_entries_request ||
@@ -1944,6 +1946,18 @@ std::vector<raft_server::peer_info> raft_server::get_peer_info_all(
     bool include_matched_idx_updates) const {
     std::vector<raft_server::peer_info> ret;
     get_peer_info_all(ret, config_log_index_out, include_matched_idx_updates);
+    return ret;
+}
+
+std::vector<std::pair<int32, peer_liveness_timing_snapshot>>
+raft_server::get_inbound_append_timing_all() const {
+    std::vector<std::pair<int32, peer_liveness_timing_snapshot>> ret;
+    recur_lock(lock_);
+    ret.reserve(peers_.size());
+    for (const auto& entry: peers_) {
+        ret.emplace_back(entry.first,
+                         entry.second->get_peer_liveness_timing_snapshot());
+    }
     return ret;
 }
 

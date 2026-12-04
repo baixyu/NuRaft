@@ -348,6 +348,20 @@ public:
     void record_inbound_append_commit(uint64_t elapsed_us) {
         inbound_append_commit_.record(elapsed_us);
     }
+    void record_inbound_batch_lock_wait(uint64_t elapsed_us) {
+        inbound_batch_lock_wait_.record(elapsed_us);
+    }
+    void record_inbound_batch(uint64_t handler_us,
+                              uint64_t log_work_us,
+                              uint64_t durable_wait_us,
+                              uint64_t commit_us,
+                              uint64_t entries) {
+        inbound_batch_handler_.record(handler_us);
+        inbound_batch_log_work_.record(log_work_us);
+        inbound_batch_durable_wait_.record(durable_wait_us);
+        inbound_batch_commit_.record(commit_us);
+        inbound_batch_entries_.fetch_add(entries, std::memory_order_relaxed);
+    }
     void record_raft_response_lock_wait(uint64_t elapsed_us) {
         raft_response_lock_wait_.record(elapsed_us);
     }
@@ -401,6 +415,14 @@ public:
             heartbeat_side_channel_accepted_.load(std::memory_order_relaxed);
         result.heartbeat_side_channel_failed =
             heartbeat_side_channel_failed_.load(std::memory_order_relaxed);
+        result.inbound_batch_lock_wait = inbound_batch_lock_wait_.snapshot();
+        result.inbound_batch_handler = inbound_batch_handler_.snapshot();
+        result.inbound_batch_log_work = inbound_batch_log_work_.snapshot();
+        result.inbound_batch_durable_wait =
+            inbound_batch_durable_wait_.snapshot();
+        result.inbound_batch_commit = inbound_batch_commit_.snapshot();
+        result.inbound_batch_entries =
+            inbound_batch_entries_.load(std::memory_order_relaxed);
         return result;
     }
 
@@ -896,6 +918,12 @@ private:
     std::atomic<uint64_t> heartbeat_side_channel_sent_{0};
     std::atomic<uint64_t> heartbeat_side_channel_accepted_{0};
     std::atomic<uint64_t> heartbeat_side_channel_failed_{0};
+    atomic_timing_stats inbound_batch_lock_wait_;
+    atomic_timing_stats inbound_batch_handler_;
+    atomic_timing_stats inbound_batch_log_work_;
+    atomic_timing_stats inbound_batch_durable_wait_;
+    atomic_timing_stats inbound_batch_commit_;
+    std::atomic<uint64_t> inbound_batch_entries_{0};
 };
 
 /** Records how long a liveness-path caller held the shared Raft mutex. */

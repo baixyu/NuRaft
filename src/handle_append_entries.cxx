@@ -1083,6 +1083,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         source_peer_it->second->record_inbound_append_durable_wait(
             durable_wait_us);
         source_peer_it->second->record_inbound_append_commit(commit_stage_us);
+        if (!req.log_entries().empty()) {
+            source_peer_it->second->record_inbound_batch(
+                total_us, log_work_us, durable_wait_us, commit_stage_us,
+                req.log_entries().size());
+        }
     }
     const int32 time_ms = static_cast<int32>(total_us / 1000);
     if (time_ms >= ctx_->get_params()->heart_beat_interval_) {
