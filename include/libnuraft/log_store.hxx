@@ -231,6 +231,26 @@ public:
      * @return The last durable log index.
      */
     virtual ulong last_durable_index() { return next_slot() - 1; }
+
+    /**
+     * (Percona, ADR-0042)
+     * Monotonic counter that changes whenever an entry already handed to
+     * this store may have been replaced or dropped from the tail: a conflict
+     * overwrite (`write_at`), `apply_pack`, or a failed batch that discards
+     * queued entries.  Appending new entries and prefix compaction do not
+     * change it.
+     *
+     * A follower that defers its AppendEntries response until the entries
+     * are durable records this value when it stores them, and must not
+     * report them as matched if it changed in between: the range it would
+     * acknowledge may then hold different content.
+     *
+     * The default (a constant) is only correct for a store whose append
+     * boundary is synchronous, so that no response is ever deferred.
+     *
+     * @return The current rewrite generation.
+     */
+    virtual uint64_t rewrite_generation() { return 0; }
 };
 
 }

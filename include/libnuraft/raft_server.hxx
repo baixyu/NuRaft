@@ -1349,6 +1349,14 @@ protected:
 
     bool try_update_precommit_index(ulong desired, const size_t MAX_ATTEMPTS = 10);
 
+    /**
+     * ADR-0042 I2: a follower never commits past its own durable log prefix.
+     * Returns `target` capped by `log_store::last_durable_index()` when
+     * `parallel_log_appending_` is on (a fenced store reports 0, which
+     * stops the commit index instead of covering bytes that may be gone).
+     */
+    ulong cap_follower_commit_by_durability(ulong target);
+
     void handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     void handle_ext_resp_err(rpc_exception& err);
     void handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p);
@@ -1535,6 +1543,16 @@ protected:
      * Only valid when the current role is `follower`.
      */
     std::atomic<ulong> leader_commit_index_;
+
+    /**
+     * ADR-0042 I2: the commit index the last accepted AppendEntries asked
+     * this follower to reach, `min(req.commit_idx, last index the request
+     * proved to match)`, before the durability cap.  Every index up to it is
+     * committed in the cluster, so it never needs to go back.  When the
+     * durability cap held the commit index below it, the WAL completion
+     * notification finishes the job instead of waiting for the next request.
+     */
+    std::atomic<ulong> follower_commit_target_{0};
 
     /**
      * Target commit index.

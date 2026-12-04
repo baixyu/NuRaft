@@ -1054,7 +1054,17 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         // If updating `precommit_index_` failed, we SHOULD NOT update
         // commit index as well.
     } else {
-        commit( std::min( req.get_commit_idx(), target_precommit_index ) );
+        const ulong commit_target =
+            std::min( req.get_commit_idx(), target_precommit_index );
+        ulong prev_target = follower_commit_target_.load();
+        while ( prev_target < commit_target &&
+                !follower_commit_target_.compare_exchange_weak
+                    ( prev_target, commit_target ) ) {}
+        // ADR-0042 I2: never past the local durable prefix.  Today the
+        // durable wait above already covers `target_precommit_index`, so
+        // this cap only bites on a fenced store; once the wait is deferred
+        // it is what keeps a follower from applying an entry it could lose.
+        commit( cap_follower_commit_by_durability(commit_target) );
     }
     const uint64_t commit_stage_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1543,7 +1553,30 @@ void raft_server::notify_log_append_completion(bool ok) {
 
         // Follower: wake up the waiting thread.
         ea_follower_log_append_->invoke();
+
+        // ADR-0042 I2: if the durability cap held the commit index back,
+        // catch up now rather than on the next AppendEntries.  Woken first:
+        // the appending thread may hold `lock_` while it waits for exactly
+        // this batch.  Cheap when nothing was held back (atomics only).
+        if ( follower_commit_target_.load() > quick_commit_index_.load() ) {
+            recur_lock(lock_);
+            if (role_ == srv_role::follower) {
+                commit( cap_follower_commit_by_durability
+                            ( follower_commit_target_.load() ) );
+            }
+        }
     }
+}
+
+ulong raft_server::cap_follower_commit_by_durability(ulong target) {
+    if (!ctx_->get_params()->parallel_log_appending_) return target;
+    const ulong durable = log_store_->last_durable_index();
+    if (durable < target) {
+        p_tr( "follower commit capped by local durability: %" PRIu64
+              " -> %" PRIu64, target, durable );
+        return durable;
+    }
+    return target;
 }
 
 } // namespace nuraft;
