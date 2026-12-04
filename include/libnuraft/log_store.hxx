@@ -110,6 +110,25 @@ public:
     }
 
     /**
+     * (Percona, ADR-0042) Follower-side batch boundary, used instead of
+     * `end_of_append_batch` when `raft_params::follower_deferred_durable_ack_`
+     * is on.  Same contract as `start_append_batch_durability`: an
+     * implementation may start making the batch durable and return `false`
+     * at once, and must then report the outcome through
+     * `raft_server::notify_log_append_completion`.
+     *
+     * @param start The start log index number (inclusive).
+     * @param cnt The number of log entries written.
+     * @return `true` if the batch is durable when this returns (the default,
+     *         which calls `end_of_append_batch`), `false` if durability is
+     *         still in progress.
+     */
+    virtual bool start_follower_append_batch_durability(ulong start, ulong cnt) {
+        end_of_append_batch(start, cnt);
+        return true;
+    }
+
+    /**
      * Get log entries with index [start, end).
      *
      * Return nullptr to indicate error if any log entry within the requested range

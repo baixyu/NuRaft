@@ -103,6 +103,7 @@ struct raft_params {
         , max_log_gap_in_stream_(0)
         , max_bytes_in_flight_in_stream_(0)
         , heartbeat_side_channel_(false)
+        , follower_deferred_durable_ack_(false)
         {}
 
     /**
@@ -655,6 +656,23 @@ public:
      * only the commit decision waits for both.
      */
     bool leader_commit_requires_local_durability_;
+
+    /**
+     * (Percona, ADR-0042) Only meaningful with `parallel_log_appending_`.
+     *
+     * If `true`, a follower does not wait for its WAL inside the server lock.
+     * It stores the entries, closes the batch through
+     * `log_store::start_follower_append_batch_durability`, and defers the
+     * accepted AppendEntries response until `log_store::last_durable_index`
+     * covers the request (the response is still never sent before that).
+     * The response becomes a rejection if `log_store::rewrite_generation`
+     * changed in between, and is never sent if the store fails.
+     *
+     * Requires an RPC layer that honours `resp_msg::set_async_cb` for
+     * AppendEntries (asio_service does), and a log store that reports every
+     * batch through `raft_server::notify_log_append_completion`.
+     */
+    bool follower_deferred_durable_ack_;
 
     /**
      * If non-zero, streaming mode is enabled and `append_entries` requests are

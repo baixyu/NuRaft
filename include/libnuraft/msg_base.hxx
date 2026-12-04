@@ -38,6 +38,11 @@ public:
         return this->term_;
     }
 
+    /** Only for a response finished after its handler returned (ADR-0042). */
+    void set_term(ulong term) {
+        this->term_ = term;
+    }
+
     msg_type get_type() const {
         return this->type_;
     }

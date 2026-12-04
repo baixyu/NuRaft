@@ -973,11 +973,21 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         }
 
         // End of batch.
-        log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
-                                         req.log_entries().size() );
-
         ptr<raft_params> params = ctx_->get_params();
-        if (params->parallel_log_appending_) {
+        bool batch_durable = true;
+        if ( params->parallel_log_appending_ &&
+             params->follower_deferred_durable_ack_ ) {
+            // ADR-0042: do not wait for the disk under `lock_`.  The response
+            // is deferred below until the WAL covers this request.
+            batch_durable = log_store_->start_follower_append_batch_durability
+                            ( req.get_last_log_idx() + 1,
+                              req.log_entries().size() );
+        } else {
+            log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
+                                             req.log_entries().size() );
+        }
+
+        if (params->parallel_log_appending_ && batch_durable) {
             const auto durable_wait_started = std::chrono::steady_clock::now();
             uint64_t last_durable_index = log_store_->last_durable_index();
             while ( last_durable_index <
@@ -1070,7 +1080,28 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - commit_stage_started).count());
 
-    resp->accept(target_precommit_index + 1);
+    ptr<raft_params> ack_params = ctx_->get_params();
+    if ( ack_params->parallel_log_appending_ &&
+         ack_params->follower_deferred_durable_ack_ &&
+         log_store_->last_durable_index() < target_precommit_index ) {
+        // ADR-0042 I1: an accepted response claims this member holds the
+        // entries up to `target_precommit_index` durably.  Until the WAL
+        // covers them, hold the response.  This also applies to an empty
+        // request (heartbeat, side channel) whose previous index is still in
+        // flight from an earlier request.  The generation is read after
+        // this request's own stores, so only a later rewrite changes it.
+        defer_follower_ack( resp,
+                            target_precommit_index,
+                            log_store_->rewrite_generation() );
+    } else {
+        resp->accept(target_precommit_index + 1);
+        if (ack_params->follower_deferred_durable_ack_) {
+            // A rewrite (write_at) publishes its durable index without a
+            // completion notification: finish what it unblocked or
+            // invalidated now rather than after the next WAL batch.
+            complete_follower_acks();
+        }
+    }
 
     // Modified by Jung-Sang Ahn, Mar 28 2018.
     // Restart election timer here, as this function may take long time.
@@ -1518,6 +1549,11 @@ ulong raft_server::get_expected_committed_log_idx() {
 void raft_server::notify_log_append_completion(bool ok) {
     p_tr("got log append completion notification: %s", ok ? "OK" : "FAILED");
 
+    // ADR-0042: deferred AppendEntries responses (from any earlier follower
+    // period) are finished in either role, outside `lock_`.  On failure they
+    // are dropped before anything else, so none can be sent as accepted.
+    if (!ok) complete_follower_acks(true);
+
     if (role_ == srv_role::leader) {
         recur_lock(lock_);
         if (!ok) {
@@ -1566,6 +1602,107 @@ void raft_server::notify_log_append_completion(bool ok) {
             }
         }
     }
+
+    complete_follower_acks();
+}
+
+void raft_server::defer_follower_ack(ptr<resp_msg>& resp,
+                                     ulong target,
+                                     uint64_t generation)
+{
+    ptr< cmd_result< ptr<buffer> > > result =
+        cs_new< cmd_result< ptr<buffer> > >();
+    {   std::lock_guard<std::mutex> guard(deferred_acks_lock_);
+        deferred_acks_.push_back( deferred_follower_ack{
+            target, generation, resp, result,
+            std::chrono::steady_clock::now() } );
+    }
+    deferred_acks_total_.fetch_add(1, std::memory_order_relaxed);
+    resp->set_async_cb( [result]() { return result; } );
+    p_tr("defer append_entries response to %d until durable %" PRIu64,
+         resp->get_dst(), target);
+
+    // The batch may have become durable (and its notification may have run)
+    // between the durability check and the registration above.
+    complete_follower_acks();
+}
+
+void raft_server::complete_follower_acks(bool fail_all) {
+    struct finished_ack {
+        deferred_follower_ack ack_;
+        cmd_result_code code_;
+    };
+    std::vector<finished_ack> finished;
+    {   std::lock_guard<std::mutex> guard(deferred_acks_lock_);
+        if (deferred_acks_.empty()) return;
+        // Read the durable index before the generation: if the generation is
+        // still the one recorded, no rewrite had started when the durable
+        // index was read, so the entries it covers are the ones received.
+        const ulong durable = fail_all ? 0 : log_store_->last_durable_index();
+        const uint64_t generation =
+            fail_all ? 0 : log_store_->rewrite_generation();
+        for (auto it = deferred_acks_.begin(); it != deferred_acks_.end(); ) {
+            if (fail_all) {
+                finished.push_back( finished_ack{ *it, cmd_result_code::FAILED } );
+            } else if (it->generation_ != generation) {
+                // I3: the range may hold different content now.  The leader
+                // treats a rejection as a mismatch and re-probes.
+                it->resp_->reject( log_store_->next_slot() );
+                finished.push_back( finished_ack{ *it, cmd_result_code::OK } );
+                deferred_acks_rejected_.fetch_add(1, std::memory_order_relaxed);
+            } else if (durable >= it->target_) {
+                it->resp_->accept( it->target_ + 1 );
+                finished.push_back( finished_ack{ *it, cmd_result_code::OK } );
+                deferred_acks_accepted_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ++it;
+                continue;
+            }
+            it = deferred_acks_.erase(it);
+        }
+    }
+    if (finished.empty()) return;
+
+    // A higher term reached this member while the response waited: report
+    // it, so that an old leader steps down instead of counting the response.
+    const ulong current_term = state_->get_term();
+    const auto now = std::chrono::steady_clock::now();
+    for (finished_ack& entry: finished) {
+        if (entry.code_ == cmd_result_code::FAILED) {
+            deferred_acks_failed_.fetch_add(1, std::memory_order_relaxed);
+        } else if (entry.ack_.resp_->get_term() < current_term) {
+            entry.ack_.resp_->set_term(current_term);
+        }
+        const uint64_t waited_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                now - entry.ack_.deferred_at_).count());
+        deferred_acks_wait_us_total_.fetch_add(waited_us,
+                                               std::memory_order_relaxed);
+        uint64_t prev_max = deferred_acks_wait_us_max_.load();
+        while ( prev_max < waited_us &&
+                !deferred_acks_wait_us_max_.compare_exchange_weak
+                    (prev_max, waited_us) ) {}
+
+        ptr<buffer> no_ctx = entry.ack_.resp_->get_ctx();
+        ptr<std::exception> no_err;
+        entry.ack_.result_->set_result(no_ctx, no_err, entry.code_);
+    }
+}
+
+follower_deferred_ack_stats
+raft_server::get_follower_deferred_ack_stats() const {
+    follower_deferred_ack_stats ret;
+    ret.deferred_ = deferred_acks_total_.load(std::memory_order_relaxed);
+    ret.accepted_ = deferred_acks_accepted_.load(std::memory_order_relaxed);
+    ret.rejected_ = deferred_acks_rejected_.load(std::memory_order_relaxed);
+    ret.failed_ = deferred_acks_failed_.load(std::memory_order_relaxed);
+    ret.wait_us_total_ =
+        deferred_acks_wait_us_total_.load(std::memory_order_relaxed);
+    ret.wait_us_max_ = deferred_acks_wait_us_max_.load(std::memory_order_relaxed);
+    {   std::lock_guard<std::mutex> guard(deferred_acks_lock_);
+        ret.pending_ = deferred_acks_.size();
+    }
+    return ret;
 }
 
 ulong raft_server::cap_follower_commit_by_durability(ulong target) {

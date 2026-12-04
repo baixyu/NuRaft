@@ -98,6 +98,12 @@ public:
         accepted_ = true;
     }
 
+    /** Turn a not-yet-sent response into a rejection (ADR-0042 I3). */
+    void reject(ulong next_idx) {
+        next_idx_ = next_idx;
+        accepted_ = false;
+    }
+
     void set_ctx(ptr<buffer> src) {
         ctx_ = src;
     }

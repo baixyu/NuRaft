@@ -544,6 +544,10 @@ void raft_server::shutdown() {
 
     p_in("sent stop signal to the commit thread.");
 
+    // ADR-0042: drop deferred AppendEntries responses; none may be sent once
+    // this server stops observing its WAL.
+    complete_follower_acks(true);
+
     // Cancel all scheduler tasks.
     // TODO: how do we guarantee all tasks are done?
     cancel_schedulers();

@@ -729,8 +729,8 @@ private:
 
         if (resp->has_async_cb()) {
             // Response will be ready later, setup a callback function
-            // (only for auto-forwarding with `client_request` type
-            //  in async handling mode).
+            // (auto-forwarding with `client_request` type in async handling
+            //  mode, and ADR-0042 deferred AppendEntries responses).
             ptr< cmd_result< ptr<buffer> > > ret = resp->call_async_cb();
 
             // WARNING: `self` should be captured to avoid releasing this `rpc_session`.
@@ -738,6 +738,21 @@ private:
                 [this, self, req, resp]
                 ( cmd_result<ptr<buffer>, ptr<std::exception>>& res,
                   ptr<std::exception>& exp ) {
+                    if ( req->get_type() == msg_type::append_entries_request &&
+                         res.get_result_code() != cmd_result_code::OK ) {
+                        // ADR-0042 I4: the WAL failed (or the server is
+                        // stopping) before this response became true.
+                        // Never send it; closing the session makes the
+                        // leader treat the request as lost.
+                        p_wn( "session %" PRIu64 ": dropping a deferred "
+                              "append_entries response (result %d), "
+                              "closing the session",
+                              session_id_, (int)res.get_result_code() );
+                        this->stop();
+                        // Last: this destroys the running handler and `self`.
+                        res.reset();
+                        return;
+                    }
                     resp->set_ctx(res.get());
                     on_resp_ready(req, resp);
                     // This is needed to avoid circular reference.

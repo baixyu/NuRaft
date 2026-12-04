@@ -112,6 +112,26 @@ struct peer_liveness_timing_snapshot {
     std::uint64_t inbound_batch_entries{0};
 };
 
+/**
+ * ADR-0042: cumulative counters of AppendEntries responses a member deferred
+ * until its WAL covered them (`raft_params::follower_deferred_durable_ack_`).
+ */
+struct follower_deferred_ack_stats {
+    /** Responses deferred because the WAL did not cover them yet. */
+    std::uint64_t deferred_{0};
+    /** Deferred responses later sent as accepted. */
+    std::uint64_t accepted_{0};
+    /** Deferred responses turned into rejections (I3, rewrite). */
+    std::uint64_t rejected_{0};
+    /** Deferred responses dropped without a reply (I4, WAL failure / stop). */
+    std::uint64_t failed_{0};
+    /** Currently waiting. */
+    std::uint64_t pending_{0};
+    /** Total and maximum microseconds from deferral to completion. */
+    std::uint64_t wait_us_total_{0};
+    std::uint64_t wait_us_max_{0};
+};
+
 }  // namespace nuraft
 
 #endif  // _READ_INDEX_TIMING_HXX_

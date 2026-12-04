@@ -911,6 +911,12 @@ public:
     std::vector<std::pair<int32, peer_liveness_timing_snapshot>>
         get_inbound_append_timing_all() const;
 
+    /**
+     * ADR-0042: cumulative counters of AppendEntries responses this member
+     * deferred until its WAL covered them (`follower_deferred_durable_ack_`).
+     */
+    follower_deferred_ack_stats get_follower_deferred_ack_stats() const;
+
     /** Total ReadIndex RPC pool allocation failures caused by all slots being busy. */
     uint64_t get_read_index_rpc_pool_saturation_count() const;
 
@@ -1553,6 +1559,46 @@ protected:
      * notification finishes the job instead of waiting for the next request.
      */
     std::atomic<ulong> follower_commit_target_{0};
+
+    /**
+     * ADR-0042: an accepted AppendEntries response held back until the local
+     * WAL covers `target_` (I1), and dropped or turned into a rejection if
+     * the store failed (I4) or rewrote entries (`generation_`, I3).
+     */
+    struct deferred_follower_ack {
+        ulong target_;
+        uint64_t generation_;
+        ptr<resp_msg> resp_;
+        ptr< cmd_result< ptr<buffer> > > result_;
+        std::chrono::steady_clock::time_point deferred_at_;
+    };
+
+    /**
+     * Hold `resp` until the WAL covers `target`; the RPC layer sends it when
+     * the returned result is set.  Registers first and then re-checks, so a
+     * completion that raced with the registration is never lost.
+     */
+    void defer_follower_ack(ptr<resp_msg>& resp,
+                            ulong target,
+                            uint64_t generation);
+
+    /**
+     * Finish every deferred response that can be finished now: accepted
+     * when the WAL covers it, rejected when the rewrite generation moved,
+     * dropped (result code FAILED, the RPC layer closes the session) when
+     * `fail_all` is set.  Takes only `deferred_acks_lock_`; the results are
+     * set after releasing it, so it may run with or without `lock_`.
+     */
+    void complete_follower_acks(bool fail_all = false);
+
+    mutable std::mutex deferred_acks_lock_;
+    std::list<deferred_follower_ack> deferred_acks_;
+    std::atomic<uint64_t> deferred_acks_total_{0};
+    std::atomic<uint64_t> deferred_acks_accepted_{0};
+    std::atomic<uint64_t> deferred_acks_rejected_{0};
+    std::atomic<uint64_t> deferred_acks_failed_{0};
+    std::atomic<uint64_t> deferred_acks_wait_us_total_{0};
+    std::atomic<uint64_t> deferred_acks_wait_us_max_{0};
 
     /**
      * Target commit index.
